@@ -31,22 +31,25 @@ type instanceBody struct {
 	// out ("reboot", "stop", ...). Empty when the instance is settled. The
 	// portal shows it so a second click can explain "再起動中です" instead of
 	// returning a generic incorrect-state error.
-	PendingAction    string            `json:"pending_action,omitempty"`
-	StateReason      string            `json:"state_reason,omitempty"`
-	PrivateIPAddress string            `json:"private_ip_address,omitempty"`
-	MACAddress       string            `json:"mac_address"`
-	VCPUs            int               `json:"vcpus"`
-	MemoryMiB        int               `json:"memory_mib"`
-	MemoryMinMiB     int               `json:"memory_min_mib"`
-	Ballooning       bool              `json:"ballooning"`
-	RootDiskGiB      int               `json:"root_disk_gib"`
-	DiskTier         string            `json:"disk_tier"`
-	SubnetID         string            `json:"subnet_id"`
-	KeyName          string            `json:"key_name,omitempty"`
-	Tags             map[string]string `json:"tags,omitempty"`
-	ClientToken      string            `json:"client_token,omitempty"`
-	LaunchTime       time.Time         `json:"launch_time"`
-	TerminatedAt     *time.Time        `json:"terminated_at,omitempty"`
+	PendingAction    string `json:"pending_action,omitempty"`
+	StateReason      string `json:"state_reason,omitempty"`
+	PrivateIPAddress string `json:"private_ip_address,omitempty"`
+	MACAddress       string `json:"mac_address"`
+	VCPUs            int    `json:"vcpus"`
+	MemoryMiB        int    `json:"memory_mib"`
+	MemoryMinMiB     int    `json:"memory_min_mib"`
+	Ballooning       bool   `json:"ballooning"`
+	RootDiskGiB      int    `json:"root_disk_gib"`
+	DiskTier         string `json:"disk_tier"`
+	SubnetID         string `json:"subnet_id"`
+	// USBMappings names the Proxmox USB resource mappings passed through to
+	// the VM, in slot order. Always present, empty when there are none.
+	USBMappings  []string          `json:"usb_mappings"`
+	KeyName      string            `json:"key_name,omitempty"`
+	Tags         map[string]string `json:"tags,omitempty"`
+	ClientToken  string            `json:"client_token,omitempty"`
+	LaunchTime   time.Time         `json:"launch_time"`
+	TerminatedAt *time.Time        `json:"terminated_at,omitempty"`
 	// Adopted marks an instance that already existed and was registered into
 	// the cloud, rather than created by a launch. It has no source image.
 	Adopted bool `json:"adopted,omitempty"`
@@ -86,8 +89,8 @@ func instanceJSON(service *compute.Service, i db.Instance, owned bool, groups []
 		MACAddress:       i.MACAddress, VCPUs: i.CPUCores, MemoryMiB: i.MemoryMiB, MemoryMinMiB: i.MemoryMinMiB,
 		Ballooning:  i.Ballooning,
 		RootDiskGiB: i.RootDiskGiB, DiskTier: i.DiskTier, KeyName: i.KeyName,
-		SubnetID: instanceSubnetID(service, i),
-		Tags:     i.Tags, LaunchTime: i.LaunchTime.UTC(), TerminatedAt: timeOrNil(i.TerminatedAt),
+		SubnetID: instanceSubnetID(service, i), USBMappings: usbMappingsBody(i.USBMappings),
+		Tags: i.Tags, LaunchTime: i.LaunchTime.UTC(), TerminatedAt: timeOrNil(i.TerminatedAt),
 		Adopted: i.Adopted,
 	}
 	if owned {
@@ -277,7 +280,7 @@ func (s *Server) describeInstance(w http.ResponseWriter, r *http.Request, c *cal
 func (s *Server) modifyInstance(w http.ResponseWriter, r *http.Request, c *call) {
 	if !c.principal.account.IsAdmin {
 		s.recordDenied(r.Context(), c.event("UnauthorizedOperation", map[string]any{"reason": "requires admins"}))
-		writeError(w, r, http.StatusForbidden, "UnauthorizedOperation", "only admins may change an instance's size")
+		writeError(w, r, http.StatusForbidden, "UnauthorizedOperation", "only admins may change an instance's size or USB devices")
 		return
 	}
 	service := s.computeService(w, r)
@@ -292,7 +295,7 @@ func (s *Server) modifyInstance(w http.ResponseWriter, r *http.Request, c *call)
 	instance, err := service.Modify(r.Context(), id, request, func(tx pgx.Tx, i db.Instance) error {
 		event := c.event("", map[string]any{"owner_account_id": i.AccountID, "vcpus": i.CPUCores,
 			"memory_mib": i.MemoryMiB, "memory_min_mib": i.MemoryMinMiB, "ballooning": i.Ballooning,
-			"root_disk_gib": i.RootDiskGiB})
+			"root_disk_gib": i.RootDiskGiB, "usb_mappings": i.USBMappings})
 		event.ResourceID = i.ID
 		return db.RecordAudit(r.Context(), tx, event)
 	})
@@ -390,4 +393,11 @@ func (s *Server) describeInstanceTypes(w http.ResponseWriter, r *http.Request, c
 	}
 	sort.Slice(body, func(i, j int) bool { return body[i].MemoryMiB < body[j].MemoryMiB })
 	writeJSON(w, http.StatusOK, map[string]any{"instance_types": body})
+}
+
+func usbMappingsBody(mappings []string) []string {
+	if mappings == nil {
+		return []string{}
+	}
+	return mappings
 }

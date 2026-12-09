@@ -6,7 +6,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"regexp"
+	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/rurutheGeek/shake-cloud/api/internal/db"
@@ -20,11 +23,55 @@ type ModifyRequest struct {
 	MemoryMinMiB *int  `json:"memory_min_mib"`
 	Ballooning   *bool `json:"ballooning"`
 	RootDiskGiB  *int  `json:"root_disk_gib"`
+	// USBMappings replaces the USB devices passed through to the VM. Each is
+	// the name of a Proxmox USB resource mapping; an empty list removes them
+	// all. Unlike the size, this applies to a running VM (USB is hotplugged).
+	USBMappings *[]string `json:"usb_mappings"`
 }
 
 func (r ModifyRequest) empty() bool {
 	return r.VCPUs == nil && r.MemoryMiB == nil && r.MemoryMinMiB == nil &&
-		r.Ballooning == nil && r.RootDiskGiB == nil
+		r.Ballooning == nil && r.RootDiskGiB == nil && r.USBMappings == nil
+}
+
+// maxUSBMappings is how many USB slots the API hands out (usb0 to usb3).
+const maxUSBMappings = 4
+
+var usbMappingName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
+
+func validateUSBMappings(mappings []string) error {
+	if len(mappings) > maxUSBMappings {
+		return refuse(http.StatusBadRequest, "InvalidParameterValue",
+			"usb_mappings can name at most %d mappings", maxUSBMappings)
+	}
+	seen := map[string]bool{}
+	for _, name := range mappings {
+		if !usbMappingName.MatchString(name) {
+			return refuse(http.StatusBadRequest, "InvalidParameterValue",
+				"usb_mappings: %q is not a mapping name", name)
+		}
+		if seen[name] {
+			return refuse(http.StatusBadRequest, "InvalidParameterValue",
+				"usb_mappings: %q is given twice", name)
+		}
+		seen[name] = true
+	}
+	return nil
+}
+
+// usbParams turns the wanted mappings into the VM config change: one usbN per
+// mapping, and the slots the VM had beyond them deleted.
+func usbParams(params url.Values, previous, wanted []string) {
+	for i, name := range wanted {
+		params.Set(fmt.Sprintf("usb%d", i), "mapping="+name)
+	}
+	var drop []string
+	for i := len(wanted); i < len(previous); i++ {
+		drop = append(drop, fmt.Sprintf("usb%d", i))
+	}
+	if len(drop) > 0 {
+		params.Set("delete", strings.Join(drop, ","))
+	}
 }
 
 // target is the size the instance ends up with. A floor that no longer fits the
@@ -66,7 +113,7 @@ func (r ModifyRequest) target(i db.Instance) Spec {
 func (s *Service) Modify(ctx context.Context, id string, r ModifyRequest, audit func(pgx.Tx, db.Instance) error) (db.Instance, error) {
 	if r.empty() {
 		return db.Instance{}, refuse(http.StatusBadRequest, "InvalidParameterValue",
-			"give at least one of vcpus, memory_mib, memory_min_mib, ballooning or root_disk_gib")
+			"give at least one of vcpus, memory_mib, memory_min_mib, ballooning, root_disk_gib or usb_mappings")
 	}
 	instance, err := db.GetInstance(ctx, s.Pool, id)
 	if errors.Is(err, db.ErrNotFound) {
@@ -99,9 +146,18 @@ func (s *Service) Modify(ctx context.Context, id string, r ModifyRequest, audit 
 		}
 	}
 
+	usb := instance.USBMappings
+	if r.USBMappings != nil {
+		if err := validateUSBMappings(*r.USBMappings); err != nil {
+			return db.Instance{}, err
+		}
+		usb = *r.USBMappings
+	}
+	usbChanged := !slices.Equal(usb, instance.USBMappings)
+
 	current := Spec{CPUCores: instance.CPUCores, MemoryMiB: instance.MemoryMiB,
 		MemoryMinMiB: instance.MemoryMinMiB, Ballooning: instance.Ballooning}
-	if target == current && disk == instance.RootDiskGiB {
+	if target == current && disk == instance.RootDiskGiB && !usbChanged {
 		return instance, nil
 	}
 	switch {
@@ -154,6 +210,11 @@ func (s *Service) Modify(ctx context.Context, id string, r ModifyRequest, audit 
 		// 0 is how Proxmox disables the balloon driver.
 		params.Set("balloon", strconv.Itoa(target.MemoryMinMiB))
 	}
+	if usbChanged {
+		// Proxmox checks Mapping.Use on /mapping/usb/<name>, so a mapping the
+		// administrator did not allow the API to use is refused there.
+		usbParams(params, instance.USBMappings, usb)
+	}
 	if len(params) > 0 {
 		if err := s.PVE.UpdateVMConfig(ctx, vmid, params); err != nil {
 			return db.Instance{}, fmt.Errorf("update VM config: %w", err)
@@ -168,9 +229,17 @@ func (s *Service) Modify(ctx context.Context, id string, r ModifyRequest, audit 
 	var modified db.Instance
 	err = pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
 		var err error
-		modified, err = db.SetSpec(ctx, tx, id, target.CPUCores, target.MemoryMiB, target.MemoryMinMiB, target.Ballooning, disk)
-		if err != nil {
-			return err
+		modified = instance
+		if target != current || disk != instance.RootDiskGiB {
+			// SetSpec also clears the preset name, so only a size change calls it.
+			if modified, err = db.SetSpec(ctx, tx, id, target.CPUCores, target.MemoryMiB, target.MemoryMinMiB, target.Ballooning, disk); err != nil {
+				return err
+			}
+		}
+		if usbChanged {
+			if modified, err = db.SetUSBMappings(ctx, tx, id, usb); err != nil {
+				return err
+			}
 		}
 		if audit != nil {
 			return audit(tx, modified)
@@ -181,6 +250,7 @@ func (s *Service) Modify(ctx context.Context, id string, r ModifyRequest, audit 
 		return db.Instance{}, err
 	}
 	s.Log.Info("instance resized", "instance_id", id, "vcpus", target.CPUCores,
-		"memory_mib", target.MemoryMiB, "memory_min_mib", target.MemoryMinMiB, "root_disk_gib", disk)
+		"memory_mib", target.MemoryMiB, "memory_min_mib", target.MemoryMinMiB, "root_disk_gib", disk,
+		"usb_mappings", usb)
 	return modified, nil
 }

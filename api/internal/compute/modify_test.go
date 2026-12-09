@@ -160,3 +160,61 @@ func TestResizeIsCheckedAgainstTheQuota(t *testing.T) {
 		t.Fatalf("up to the quota: %+v (%v)", got, err)
 	}
 }
+
+func TestUSBMappingsAreHotpluggedAndRemoved(t *testing.T) {
+	s, pve, _ := testService(t)
+	alice := newAccount(t, s, "alice")
+	instance := run(t, s, alice, RunRequest{ImageID: "img-debian13", InstanceType: "small"})
+	work(t, s, 5)
+	if got := get(t, s, instance.ID); got.State != db.StateRunning {
+		t.Fatalf("state %s (%s)", got.State, got.LastError)
+	}
+
+	// USB is hotplugged, so a running VM takes it; the preset name is kept
+	// because the size did not change.
+	modified, err := s.Modify(context.Background(), instance.ID,
+		ModifyRequest{USBMappings: ptr([]string{"k11-bluetooth", "dongle"})}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(modified.USBMappings, ",") != "k11-bluetooth,dongle" || modified.InstanceType != "small" {
+		t.Fatalf("modified: %+v", modified)
+	}
+	config := pve.vms[*instance.VMID].config
+	if config["usb0"] != "mapping=k11-bluetooth" || config["usb1"] != "mapping=dongle" {
+		t.Fatalf("VM config: %v", config)
+	}
+
+	// Asking again changes nothing.
+	again, err := s.Modify(context.Background(), instance.ID,
+		ModifyRequest{USBMappings: ptr([]string{"k11-bluetooth", "dongle"})}, nil)
+	if err != nil || !again.UpdatedAt.Equal(modified.UpdatedAt) {
+		t.Fatalf("repeat: %v %+v", err, again)
+	}
+
+	// Fewer mappings delete the slots past the end.
+	if _, err := s.Modify(context.Background(), instance.ID,
+		ModifyRequest{USBMappings: ptr([]string{"k11-bluetooth"})}, nil); err != nil {
+		t.Fatal(err)
+	}
+	config = pve.vms[*instance.VMID].config
+	if config["usb0"] != "mapping=k11-bluetooth" || config["usb1"] != nil {
+		t.Fatalf("VM config after removal: %v", config)
+	}
+}
+
+func TestUSBMappingNamesAreChecked(t *testing.T) {
+	s, _, _ := testService(t)
+	alice := newAccount(t, s, "alice")
+	instance := run(t, s, alice, RunRequest{ImageID: "img-debian13", InstanceType: "small"})
+	work(t, s, 5)
+	for _, bad := range [][]string{
+		{"host=0e8d:0616"},
+		{"a", "a"},
+		{"a", "b", "c", "d", "e"},
+	} {
+		if _, err := s.Modify(context.Background(), instance.ID, ModifyRequest{USBMappings: ptr(bad)}, nil); err == nil {
+			t.Fatalf("%v was accepted", bad)
+		}
+	}
+}

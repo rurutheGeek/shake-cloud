@@ -58,8 +58,11 @@ type Instance struct {
 	DiskTier string
 	// Subnet names the segment the instance's NIC is in; "" is the default
 	// subnet. What the segment is comes from site.json.
-	Subnet   string
-	UserData string
+	Subnet string
+	// USBMappings names the Proxmox USB resource mappings passed through to the
+	// VM, in slot order (usb0, usb1, ...). Empty means none.
+	USBMappings []string
+	UserData    string
 	// KeyName and KeyPublicKey record the SSH key written into the seed image.
 	// The text is kept so that deleting the key pair afterwards changes nothing
 	// about an instance that already has it.
@@ -97,7 +100,7 @@ const instanceColumns = `i.instance_id, i.account_id,
 	coalesce((SELECT a.username FROM accounts a WHERE a.id = i.account_id), ''),
 	coalesce(i.client_token, ''), i.request_sha256, i.name,
 	i.image_id, i.guest_os, coalesce(i.install_iso_id, ''), coalesce(i.driver_iso_id, ''),
-	i.instance_type, i.cpu_cores, i.memory_mib, i.memory_min_mib, i.ballooning, i.root_disk_gib, i.disk_tier, i.subnet,
+	i.instance_type, i.cpu_cores, i.memory_mib, i.memory_min_mib, i.ballooning, i.root_disk_gib, i.disk_tier, i.subnet, i.usb_mappings,
 	i.user_data, coalesce(i.key_name, ''), coalesce(i.key_public_key, ''), i.tags,
 	i.state, coalesce(i.pending_action, ''), i.state_reason, i.last_error, i.attempts, i.next_attempt_at,
 	i.vmid, i.vm_created, i.mac_address, coalesce(i.ip_address, ''), i.netbox_ip_id, coalesce(i.seed_volume, ''),
@@ -108,7 +111,7 @@ func scanInstance(row pgx.Row) (Instance, error) {
 	var i Instance
 	err := row.Scan(&i.ID, &i.AccountID, &i.OwnerUsername, &i.ClientToken, &i.RequestSHA256, &i.Name,
 		&i.ImageID, &i.GuestOS, &i.InstallISOID, &i.DriverISOID,
-		&i.InstanceType, &i.CPUCores, &i.MemoryMiB, &i.MemoryMinMiB, &i.Ballooning, &i.RootDiskGiB, &i.DiskTier, &i.Subnet,
+		&i.InstanceType, &i.CPUCores, &i.MemoryMiB, &i.MemoryMinMiB, &i.Ballooning, &i.RootDiskGiB, &i.DiskTier, &i.Subnet, &i.USBMappings,
 		&i.UserData, &i.KeyName, &i.KeyPublicKey, &i.Tags,
 		&i.State, &i.PendingAction, &i.StateReason, &i.LastError, &i.Attempts, &i.NextAttemptAt,
 		&i.VMID, &i.VMCreated, &i.MACAddress, &i.IPAddress, &i.NetBoxIPID, &i.SeedVolume,
@@ -405,6 +408,17 @@ func SetSpec(ctx context.Context, q Querier, id string, cpuCores, memoryMiB, mem
 		    instance_type = '', updated_at = now()
 		WHERE i.instance_id = $1 RETURNING `+instanceColumns,
 		id, cpuCores, memoryMiB, memoryMinMiB, ballooning, rootDiskGiB))
+}
+
+// SetUSBMappings records the USB mappings an instance's VM now has. Like
+// SetSpec, the caller has already applied them to the hypervisor.
+func SetUSBMappings(ctx context.Context, q Querier, id string, mappings []string) (Instance, error) {
+	if mappings == nil {
+		mappings = []string{}
+	}
+	return scanInstance(q.QueryRow(ctx, `UPDATE instances AS i
+		SET usb_mappings = $2, updated_at = now()
+		WHERE i.instance_id = $1 RETURNING `+instanceColumns, id, mappings))
 }
 
 // SetAction records a requested transition. Callers hold the row via LockInstance.
