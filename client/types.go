@@ -39,6 +39,7 @@ type Instance struct {
 	RootDiskGiB      int                     `json:"root_disk_gib"`
 	DiskTier         string                  `json:"disk_tier,omitempty"`
 	SubnetID         string                  `json:"subnet_id,omitempty"`
+	USBMappings      []string                `json:"usb_mappings,omitempty"`
 	KeyName          string                  `json:"key_name,omitempty"`
 	Tags             map[string]string       `json:"tags,omitempty"`
 	ClientToken      string                  `json:"client_token,omitempty"`
@@ -81,6 +82,9 @@ type ModifyInstanceRequest struct {
 	MemoryMinMiB *int  `json:"memory_min_mib,omitempty"`
 	Ballooning   *bool `json:"ballooning,omitempty"`
 	RootDiskGiB  *int  `json:"root_disk_gib,omitempty"`
+	// USBMappings replaces the USB resource mappings passed through to the VM.
+	// A pointer to an empty list removes them all; nil leaves them alone.
+	USBMappings *[]string `json:"usb_mappings,omitempty"`
 }
 
 type AdoptRequest struct {

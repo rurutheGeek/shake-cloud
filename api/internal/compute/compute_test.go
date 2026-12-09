@@ -169,6 +169,12 @@ func (f *fakePVE) UpdateVMConfig(ctx context.Context, vmid int, params url.Value
 		return forbidden(vmid)
 	}
 	for key := range params {
+		if key == "delete" {
+			for _, name := range strings.Split(params.Get(key), ",") {
+				delete(vm.config, name)
+			}
+			continue
+		}
 		vm.config[key] = params.Get(key)
 	}
 	return nil

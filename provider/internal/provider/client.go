@@ -112,3 +112,19 @@ func stringMap(ctx context.Context, values map[string]string) (types.Map, diag.D
 	}
 	return types.MapValueFrom(ctx, types.StringType, values)
 }
+
+func stringListValues(ctx context.Context, list types.List) ([]string, diag.Diagnostics) {
+	if list.IsNull() || list.IsUnknown() {
+		return nil, nil
+	}
+	var values []string
+	diags := list.ElementsAs(ctx, &values, false)
+	return values, diags
+}
+
+func stringList(ctx context.Context, values []string) (types.List, diag.Diagnostics) {
+	if values == nil {
+		values = []string{}
+	}
+	return types.ListValueFrom(ctx, types.StringType, values)
+}

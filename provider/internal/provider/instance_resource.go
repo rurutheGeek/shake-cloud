@@ -11,6 +11,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/setplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
@@ -46,6 +47,7 @@ type instanceResourceModel struct {
 	SubnetID         types.String `tfsdk:"subnet_id"`
 	KeyName          types.String `tfsdk:"key_name"`
 	SecurityGroupIDs types.Set    `tfsdk:"security_group_ids"`
+	USBMappings      types.List   `tfsdk:"usb_mappings"`
 	UserData         types.String `tfsdk:"user_data"`
 	Tags             types.Map    `tfsdk:"tags"`
 	ClientToken      types.String `tfsdk:"client_token"`
@@ -145,6 +147,15 @@ func (r *instanceResource) Schema(_ context.Context, _ resource.SchemaRequest, r
 				Description:   "Security groups to attach. Omitted means the account's default group.",
 				PlanModifiers: []planmodifier.Set{setplanmodifier.UseStateForUnknown()},
 			},
+			"usb_mappings": schema.ListAttribute{
+				ElementType: types.StringType,
+				Optional:    true,
+				Computed:    true,
+				Description: "Proxmox USB resource mappings passed through to the VM, in slot order (usb0, usb1, ...). " +
+					"Only mappings the administrator made and allowed the cloud to use work. Changed in place, also while running. " +
+					"Admin only.",
+				PlanModifiers: []planmodifier.List{listplanmodifier.UseStateForUnknown()},
+			},
 			"user_data": schema.StringAttribute{
 				Optional:      true,
 				Description:   "cloud-init user data, readable from inside the guest, so not a place for secrets.",
@@ -237,6 +248,18 @@ func (r *instanceResource) Create(ctx context.Context, req resource.CreateReques
 		return
 	}
 	plan.ID = types.StringValue(instance.InstanceID)
+	// USB is attached after the launch, through the admin modify endpoint.
+	usb, diags := stringListValues(ctx, plan.USBMappings)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if len(usb) > 0 {
+		if _, err := r.client.ModifyInstance(ctx, instance.InstanceID, client.ModifyInstanceRequest{USBMappings: &usb}); err != nil {
+			addError(&resp.Diagnostics, "attach USB devices to the instance", err)
+			return
+		}
+	}
 	r.refresh(ctx, &plan, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
@@ -286,6 +309,22 @@ func (r *instanceResource) Update(ctx context.Context, req resource.UpdateReques
 	if modify.VCPUs != nil || modify.MemoryMiB != nil || modify.MemoryMinMiB != nil || modify.Ballooning != nil || modify.RootDiskGiB != nil {
 		if _, err := r.client.ModifyInstance(ctx, plan.ID.ValueString(), modify); err != nil {
 			addError(&resp.Diagnostics, "resize the instance", err)
+			return
+		}
+	}
+
+	// USB devices, which the API replaces wholesale and hotplugs.
+	if !plan.USBMappings.IsUnknown() && !plan.USBMappings.Equal(state.USBMappings) {
+		usb, diags := stringListValues(ctx, plan.USBMappings)
+		resp.Diagnostics.Append(diags...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		if usb == nil {
+			usb = []string{}
+		}
+		if _, err := r.client.ModifyInstance(ctx, plan.ID.ValueString(), client.ModifyInstanceRequest{USBMappings: &usb}); err != nil {
+			addError(&resp.Diagnostics, "change the instance's USB devices", err)
 			return
 		}
 	}
@@ -405,6 +444,10 @@ func (r *instanceResource) fill(ctx context.Context, model *instanceResourceMode
 	nameSet, nameDiags := stringSet(ctx, names)
 	diags.Append(nameDiags...)
 	model.SecurityGroupNames = nameSet
+
+	usb, usbDiags := stringList(ctx, instance.USBMappings)
+	diags.Append(usbDiags...)
+	model.USBMappings = usb
 
 	tags, tagDiags := stringMap(ctx, instance.Tags)
 	diags.Append(tagDiags...)

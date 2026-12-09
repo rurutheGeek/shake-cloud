@@ -877,9 +877,14 @@ paths:
       operationId: ModifyInstance
       x-shakecloud-scope: write
       tags: [compute]
-      summary: Change an instance's cpu, memory, ballooning or disk size. admins only.
+      summary: Change an instance's cpu, memory, ballooning, disk size or USB devices. admins only.
       description: |
         admins only.
+
+        `usb_mappings` replaces the USB devices passed through to the VM. Each
+        entry names a Proxmox USB resource mapping that the administrator made
+        and allowed the cloud to use; the first is `usb0`. An empty list removes
+        them all. USB is hotplugged, so this works while the instance runs.
 
         `vcpus`, `memory_mib` and `ballooning` can only be changed while the
         instance is **stopped**; Proxmox applies them at the next start.
@@ -906,6 +911,11 @@ paths:
                 memory_min_mib: {type: integer, minimum: 512}
                 ballooning: {type: boolean}
                 root_disk_gib: {type: integer}
+                usb_mappings:
+                  type: array
+                  maxItems: 4
+                  uniqueItems: true
+                  items: {type: string, pattern: '^[a-z0-9][a-z0-9-]{0,31}$'}
       responses:
         '200':
           description: The modified instance.
@@ -2087,6 +2097,10 @@ components:
         subnet_id:
           type: string
           description: The subnet the instance's network interface is in. Chosen at launch and never changed.
+        usb_mappings:
+          type: array
+          items: {type: string}
+          description: Proxmox USB resource mappings passed through to the VM, in slot order. Empty when there are none.
         tags:
           type: object
           additionalProperties: {type: string}
